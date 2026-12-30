@@ -20,6 +20,14 @@ Runtimes page or scripts\get-runtimes.ps1 installs one.
 .PARAMETER Lto
 How the programs are linked: fat, as every published build is, or thin, which takes minutes instead of
 the better part of an hour and is for trying the package only. The closing line names it.
+.PARAMETER Cpu
+The processor tequila.exe and the native version are compiled for, as rustc's target-cpu names it. The default,
+x86-64-v3, is every published build's. Another one (znver3: Ryzen 5000, native: this PC) is for your own PC only:
+the programs may crash at once on other processors.
+.PARAMETER Pgo
+Profile-guided optimisation, in two builds with a play session between them (docs/tuned-build.md). train builds
+slower programs that count which code runs, use builds the final ones from those counts. off, the default, does
+neither. -Lto and -Cpu must be the same for both.
 .PARAMETER PipelineList
 A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/list.rs), made with
 "tequila pipeline-list --carry <file> <render.pipelines>". With it a player's first native session has
@@ -37,12 +45,16 @@ Builds only the portable package and removes any previous installer from dist.
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\tequila-fat
+.EXAMPLE
+.\scripts\build-release.ps1 -Cpu znver3 -SkipInstaller -AllowDirty
 #>
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
     [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')][string]$Cpu = 'x86-64-v3',
+    [ValidateSet('off', 'train', 'use')][string]$Pgo = 'off',
     [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
     [string]$BuildId = '',
     [switch]$SkipBuild,
@@ -167,6 +179,17 @@ function Join-RustFlags([string]$Repo, [string[]]$Flags) {
     (@($Flags) + $remap | Where-Object { $_ }) -join [string][char]0x1F
 }
 
+# LLVM's own tool from the toolchain that builds, so that it reads the profiles that toolchain writes.
+function Find-ProfileTool([string]$Repo, [string]$Triple) {
+    Push-Location -LiteralPath $Repo
+    try { $sysroot = "$(& rustc --print sysroot)".Trim() } finally { Pop-Location }
+    $tool = Join-Path $sysroot "lib\rustlib\$Triple\bin\llvm-profdata.exe"
+    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+        throw "Missing '$tool'. Install it with: rustup component add llvm-tools"
+    }
+    $tool
+}
+
 # The same for the C sources (libopus names its file in every check): MSVC takes the checkout off
 # the front of __FILE__. Quoted, and read so by the cc crate with CC_SHELL_ESCAPED_FLAGS, for a
 # path with spaces.
@@ -246,6 +269,11 @@ if ($BuildId -and ($BuildId -notmatch '^[0-9a-f]{12}-[0-9]{14}$' -or -not $Build
     throw "BuildId '$BuildId' must match '$($commit.Substring(0, 12))-<yyyyMMddHHmmss>'."
 }
 
+# A profile fits only programs built the same way: with another -Lto the compiler drops most of it without a word.
+$pgoDir = Join-Path $TargetDir 'pgo'
+$pgoRecord = Join-Path $pgoDir 'training.json'
+if ($SkipBuild -and ($Cpu -cne 'x86-64-v3' -or $Pgo -ne 'off')) { throw '-Cpu and -Pgo have no effect with -SkipBuild.' }
+
 if ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe) + @($nativeFiles.Values)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -265,6 +293,44 @@ if ($SkipBuild) {
     $dxc = Find-Dxc
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
+
+    $tuned = @('-C', "target-cpu=$Cpu")
+    $classicFlags = $tuned
+    $nativeFlags = $tuned
+    if ($Pgo -eq 'train') {
+        [void](Find-ProfileTool $repo $targetTriple)
+        # A folder for each training build: counts of an older one would only blur this one's.
+        $training = Join-Path $pgoDir $buildId
+        $classicFlags = $tuned + @('-C', "profile-generate=$(Join-Path $training 'classic')")
+        $nativeFlags = $tuned + @('-C', "profile-generate=$(Join-Path $training 'native')")
+    } elseif ($Pgo -eq 'use') {
+        $profileTool = Find-ProfileTool $repo $targetTriple
+        if (-not (Test-Path -LiteralPath $pgoRecord -PathType Leaf)) {
+            throw "No training build in '$pgoDir'. Build with -Pgo train and play first."
+        }
+        $trained = Get-Content -Raw -LiteralPath $pgoRecord | ConvertFrom-Json
+        if ($trained.lto -cne $Lto -or $trained.cpu -cne $Cpu) {
+            throw "The training build had -Lto $($trained.lto) -Cpu $($trained.cpu). Use the same, or train again."
+        }
+        if ($trained.commit -cne $commit) {
+            Write-Warning "The training build was of commit $($trained.commit.Substring(0, 12)): code changed since then is not optimised by its profile."
+        }
+        $profiles = @{}
+        foreach ($part in @('classic', 'native')) {
+            $counts = Join-Path (Join-Path $pgoDir $trained.buildId) $part
+            if (-not (Get-ChildItem -LiteralPath $counts -Filter '*.profraw' -File -ErrorAction SilentlyContinue)) {
+                Write-Warning "No profile of the $part version in '$counts': it is built without one."
+                continue
+            }
+            $merged = "$counts.profdata"
+            & $profileTool merge -o $merged $counts
+            if ($LASTEXITCODE -ne 0) { throw "llvm-profdata could not merge '$counts'." }
+            $profiles[$part] = @('-C', "profile-use=$merged")
+        }
+        if (-not $profiles.Count) { throw "The training build has not been played: '$pgoDir' holds no profile." }
+        $classicFlags = $tuned + @($profiles['classic'] | Where-Object { $_ })
+        $nativeFlags = $tuned + @($profiles['native'] | Where-Object { $_ })
+    }
 
     # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
     # build rather than failing after it (#128).
@@ -299,7 +365,7 @@ if ($SkipBuild) {
     $nativeEnv = @{
         DXC = $dxc
         RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo $nativeFlags
         CARGO_TARGET_DIR = $nativeTargetDir
         CARGO_PROFILE_RELEASE_LTO = $Lto
         TEQUILA_BUILD_ID = $buildId
@@ -322,7 +388,7 @@ if ($SkipBuild) {
         TEQUILA_NATIVE_D3D12 = $D3D12Core
         DXC = $dxc
         RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo $classicFlags
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = $Lto
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = if ($Lto -eq 'fat') { '1' } else { '16' }
@@ -339,6 +405,12 @@ if ($SkipBuild) {
     if ($env:TEQUILA_DISCORD_APP_ID) { $launcherEnv['TEQUILA_DISCORD_APP_ID'] = $env:TEQUILA_DISCORD_APP_ID }
     if ($env:TEQUILA_DISCORD_CONFIG_URL) { $launcherEnv['TEQUILA_DISCORD_CONFIG_URL'] = $env:TEQUILA_DISCORD_CONFIG_URL }
     Invoke-Build (Join-Path $launcherDir 'src-tauri') $launcherEnv { cargo build --release --locked }
+
+    if ($Pgo -eq 'train') {
+        [void][IO.Directory]::CreateDirectory($pgoDir)
+        $record = [ordered]@{ buildId = $buildId; commit = $commit; lto = $Lto; cpu = $Cpu } | ConvertTo-Json
+        [IO.File]::WriteAllText($pgoRecord, $record)
+    }
 }
 
 Assert-BuildId 'tequila.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
@@ -723,5 +795,7 @@ if ($stalePins) {
 }
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
 $ltoNote = if ($Lto -ne 'fat' -and -not $SkipBuild) { " Linked with $Lto LTO: for a test, not for a release." } else { '' }
+$tunedNote = if ($Cpu -cne 'x86-64-v3') { " Compiled for ${Cpu}: for your own PC, not for a release." } else { '' }
+if ($Pgo -eq 'train') { $tunedNote += ' A training build, slower than a normal one: play it, then build again with -Pgo use.' }
 $listNote = if ($SkipBuild) { '' } elseif ($PipelineList) { ' tequila.exe carries a list of pipelines.' } else { ' tequila.exe carries no list of pipelines (-PipelineList).' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$listNote"
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files).$ltoNote$tunedNote$listNote"

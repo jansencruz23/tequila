@@ -167,8 +167,9 @@ cargo test --manifest-path src-tauri\Cargo.toml    # Rust backend tests
 
 ```powershell
 cd native
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
 cargo build --release --locked -p tequila-game --lib
-cargo build --release --locked -p tequila-native --bin tequila-native
+cargo build --release --locked -p tequila-game --bin tequila-native
 ```
 
 Outputs `native\target\release\tequila_native.dll` and `native\target\release\tequila-native.exe`.
@@ -191,3 +192,5 @@ Outputs `target\release\tequila.exe` (classic engine alone).
 .\scripts\build-release.ps1 -Lto thin -SkipInstaller -AllowDirty   # fast local test build
 .\scripts\build-release.ps1 -Lto fat                               # full release build (clean tree)
 ```
+
+For a build tuned to your own processor (`-Cpu`) or to a profile of your own play (`-Pgo`), see [docs/tuned-build.md](docs/tuned-build.md).
