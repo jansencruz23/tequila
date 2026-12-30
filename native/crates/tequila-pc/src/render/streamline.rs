@@ -19,6 +19,7 @@
 //! * `LARP_NATIVE_STREAMLINE=0`: there is nothing of this.
 //! * `LARP_SL_ON_DEMAND=1`: the window's buffers are Streamline's only while DLSS's pictures are asked for ([`takes_window`]).
 //! * `LARP_SL_VALID_UNTIL_PRESENT=0`: have Streamline copy the textures when tagged.
+//! * `LARP_PC_SL_OWN_QUEUE=1`: the window has a queue of its own here too ([`own_queue`]), and Streamline copies the textures when tagged.
 //! * `LARP_SL_BUFFERS`: how many those are, 2 to 8 (without it 2 on an RTX 50 and 3 on all others: [`buffers_for`]).
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
 //! * `LARP_PC_FG_SAFE_RESUME=0`: use the old delay after an interruption. Failed constants or tags always disable generation.
@@ -81,7 +82,21 @@ const VALID_UNTIL_PRESENT: u32 = 1;
 
 fn lifecycle() -> u32 {
     static LIFE: OnceLock<u32> = OnceLock::new();
-    *LIFE.get_or_init(|| if says("LARP_SL_VALID_UNTIL_PRESENT") { VALID_UNTIL_PRESENT } else { ONLY_VALID_NOW })
+    *LIFE.get_or_init(|| lives(says("LARP_SL_VALID_UNTIL_PRESENT"), own_queue()))
+}
+
+/// The engine's queue writes the depth and the movements anew behind the window's list, not behind the present: on a queue of the window's own nothing
+/// keeps them until then, so they are copied in that list.
+const fn lives(until_present: bool, own_queue: bool) -> u32 {
+    if until_present && !own_queue { VALID_UNTIL_PRESENT } else { ONLY_VALID_NOW }
+}
+
+/// `LARP_PC_SL_OWN_QUEUE=1`: Streamline's window has a queue of its own. At a present the queue the window belongs to stands until DLSS's pictures are
+/// made (`eBlockPresentingClientQueue`). That is the engine's otherwise, and its next frame waits for them; so only the window does. Not measured on a
+/// card yet, therefore not without the switch.
+pub(super) fn own_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::screen::on("LARP_PC_SL_OWN_QUEUE"))
 }
 
 /// `DLSSGFlags`.
@@ -1410,7 +1425,7 @@ fn options(api: &Api, on: bool, count: u32, recompose: bool) -> Option<u32> {
             ui_buffer_format: 0,
             on_error_callback: std::ptr::null(),
             reserved15: 2,
-            queue_parallelism_mode: 0, // eBlockPresentingClientQueue orders the next frame's writes
+            queue_parallelism_mode: 0, // eBlockPresentingClientQueue orders the next frame's writes (with `own_queue` a fence does)
             enable_user_interface_recomposition: u8::from(apart),
             dynamic_target_frame_rate: 0.0,
         };
@@ -1608,7 +1623,14 @@ mod tests {
 
     #[test]
     fn tags_use_the_sdk_lifetime_selected_for_this_run() {
-        assert_eq!(lifecycle(), if says("LARP_SL_VALID_UNTIL_PRESENT") { 1 } else { 0 });
+        assert_eq!(lifecycle(), if says("LARP_SL_VALID_UNTIL_PRESENT") && !own_queue() { 1 } else { 0 });
+    }
+
+    #[test]
+    fn on_a_queue_of_the_window_s_own_tags_are_copied_at_once() {
+        assert_eq!(lives(true, false), VALID_UNTIL_PRESENT);
+        // The engine's queue only waits for the list they are tagged in, whatever the other switch says.
+        assert_eq!([lives(true, true), lives(false, true), lives(false, false)], [ONLY_VALID_NOW; 3]);
     }
 
     #[test]

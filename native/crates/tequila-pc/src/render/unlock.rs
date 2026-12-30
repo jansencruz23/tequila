@@ -456,6 +456,12 @@ pub(super) fn proxy() -> bool {
     INT8_MAKES.load(Relaxed)
 }
 
+/// Whether it makes them with DLSS's own model, and not with Intel's. Asked several times a frame.
+pub(super) fn proxy_with_dlss() -> bool {
+    static XESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    proxy() && !*XESS.get_or_init(|| int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

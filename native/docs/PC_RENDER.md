@@ -931,6 +931,12 @@ With generated pictures, with neural rendering beside the engine's frame, with R
 (`LARP_PRESENT_QUEUE`; `0`: never, `1`: always). A present waits for all its queue was given earlier; on the engine's a generated picture would wait for a good part
 of the next frame. With Frame Warp alone it has none: the engine's queue would wait for it between two frames, 0.2 ms at 4K. Fences keep the order: the window's list comes after the engine's picture is finished, and the engine goes on with that picture after the list.
 
+**Streamline's window on its own queue** (`LARP_PC_SL_OWN_QUEUE=1`; off, not measured on a card yet). Streamline's buffers belong to the engine's graphics queue, and with
+`eBlockPresentingClientQueue` that queue stands at each present until DLSS's pictures are made, so the engine's next frame waits for them. With the switch the buffers belong to
+a queue of the window's own and only that one stands. The engine's queue waits for the window's list alone, so Streamline copies depth, movements and pictures in that list
+(`eOnlyValidNow`, whatever `LARP_SL_VALID_UNTIL_PRESENT` says), which takes some video memory. Not with neural rendering or Frame Warp, where the queue stays the engine's. The end of a
+frame still does not run beside the next one here. What it can save at the most is what a frame takes longer with generated pictures than without. The log says "the window has a queue of its own".
+
 **Beside the next frame.** Neural rendering and DLSS's generated pictures only compute, and together they take about 13 ms at 4K on an RTX 4080. On the engine's queue
 the engine's next frame waits for them. So that queue only copies what they work on (picture, interface, depth, movements), and they run on a queue for
 computing while the card draws the next frame. They get the same inputs in the same order, so the pictures are the same. Two sets of pictures take turns, and no
@@ -1045,6 +1051,8 @@ even if the saved choice is Off. That choice takes effect again when generation 
 
 `tickhold.rs`: with no generated pictures or one a frame (up to three on an RTX 40 with its gate opened), and presents the screen does not hold, we hold the tick ourselves instead (`LARP_SL_REFLEX_SLEEP`:
 `1` leaves it to the driver). It follows on a fence when the card is done with each submission, and lets a tick begin just so early that its lists come as the card runs out of work.
+DLSS 2x made by the INT8 package on an RTX 20 or 30 is held like the card's own 2x; `LARP_PC_REFLEX_INT8_HOLD=0` leaves it to the driver, as it was. (Measured with a card's own 2x
+only: 37.2 fps with our hold and 34.5 with the driver's on an RTX 4080 SUPER.) Its 3x and 4x, and all it makes with Intel's model, stay the driver's.
 Where a limit of the frame rate holds the pictures, a tick begins as much later as they wait for its clock (`LARP_TICK_HOLD_CAP=0`: not, and
 the driver may take the ticks there). `LARP_TICK_HOLD_...` are Tequila's switches for trying. Where presents stand however late the ticks begin, the hold gives up for half a minute, twice as
 long each time. On a loading screen or in the front end that says nothing of the world, so there it ends as the world comes and makes no later one longer

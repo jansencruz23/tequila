@@ -17,7 +17,8 @@
 //! frame generation goes by them. At native DLSS 2x the hold can feed the card earlier, as in Classic. When the flip clock regularly holds frames
 //! the driver paces the ticks instead (`LARP_PC_REFLEX_FG_CAP=0` restores the old hold), and for the rest of the session once held ticks have left the
 //! title at half its own 30 frames a second ([`halved`]). `LARP_PC_REFLEX_FG_FIX=0` leaves all 2x ticks to the
-//! driver in auto mode. Where MFG Unlocker makes the pictures with Intel's XeSS the ticks stay ours whatever their number and however the presents
+//! driver in auto mode. DLSS 2x that the INT8 package makes on an RTX 20 or 30 is held like the card's own (`LARP_PC_REFLEX_INT8_HOLD=0`: the driver
+//! has those ticks, [`int8_hold`]). Where MFG Unlocker makes the pictures with Intel's XeSS the ticks stay ours whatever their number and however the presents
 //! stand ([`xemfg`]). The driver itself is asked for nothing but what Streamline has no word for
 //! (the card's clocks without the mode; the mode left off behind Streamline while we hold the ticks of a game with generated pictures), and need not be
 //! there.
@@ -176,6 +177,20 @@ fn driver_paces(each: u32, fix: bool, refused: bool, capped: bool, unlocked: imp
     each != 1 || !fix || refused || capped || unlocked()
 }
 
+/// One picture to a frame from the INT8 package with DLSS's model. For Streamline that is DLSS 2x as any card has it, one picture asked for and one
+/// shown, so the ticks are held as there: an RTX 4080 SUPER had 37.2 fps with our hold and 34.5 with the driver's sleep
+/// ([`super::tickhold::useful`]). Not measured with the package itself. The hold still goes to the driver where it gives up, where 2x halves
+/// ([`halved`]) and where the driver refuses.
+const fn int8_hold(each: u32, proxy_with_dlss: bool, on: bool) -> bool {
+    on && proxy_with_dlss && each == 1
+}
+
+/// `LARP_PC_REFLEX_INT8_HOLD=0`: those ticks are the driver's.
+fn int8_holds(each: u32) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    int8_hold(each, super::unlock::proxy_with_dlss(), *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_REFLEX_INT8_HOLD")))
+}
+
 /// DLSS's pictures go through Streamline and are made by MFG Unlocker with Intel's XeSS. The driver's sleep then holds all that is shown to 60 a
 /// second: an RTX 4080 SUPER with three pictures to a frame had 34 to 40 fps with our hold and 19.7 with the driver's, 33 ms of sleep before each tick,
 /// the card without work for 27 of 51 ms. Presents also stand there as soon as the pictures reach the frame limit (40 fps, 120 shown), which must not
@@ -326,7 +341,7 @@ fn meant() -> (u8, u32) {
     let alike = if streamline && dlss { paced_as(each, super::generate::by_itself(), super::unlock::proxy()) } else { each };
     let (counted, useful, given_up) = kept(xemfg, alike, super::tickhold::useful(), super::tickhold::given_up(), super::tickhold::blind());
     let left = FG_REFUSED.load(Relaxed) || HALVED.load(Relaxed);
-    let paced = streamline && dlss && driver_paces(counted, fg_fix(), left, cap_holds(), || !xemfg && alike == each && super::generate::unlocked());
+    let paced = streamline && dlss && driver_paces(counted, fg_fix(), left, cap_holds(), || !xemfg && alike == each && !int8_holds(each) && super::generate::unlocked());
     // Streamline does not report refresh headroom for generated pictures. Don't infer it from the last ordinary frame.
     let refresh = if each == 0 {
         super::refresh::holds()
@@ -890,6 +905,22 @@ pub(super) mod tests {
         // An RTX 50 makes 3x and 4x itself, a card before the RTX 40 none.
         assert!((2..=3).all(|each| !auto(each, 5, false, true, false) && !auto(each, 0, false, true, false)));
         assert_eq!([paced_as(0, 1, false), paced_as(2, 1, false), paced_as(2, 5, false), paced_as(2, 1, true)], [0, 1, 2, 2]);
+    }
+
+    #[test]
+    fn int8_2x_is_held_like_a_card_s_own_and_nothing_else_of_the_package() {
+        // (As [`meant`] asks: what is unlocked is the driver's, but for this.)
+        let auto = |each, dlss, on, refused, given_up| {
+            let paced = driver_paces(each, true, refused, false, || !int8_hold(each, dlss, on));
+            own_hold(Holder::Auto, each, true, false, given_up, paced)
+        };
+        assert!(auto(1, true, true, false, false));
+        assert!(!auto(1, true, false, false, false), "the switch");
+        assert!(!auto(1, false, true, false, false), "Intel's model, or MFG Unlocker past what the card is offered");
+        assert!((2..=3).all(|each| !auto(each, true, true, false, false)), "3x and 4x");
+        assert!(!auto(1, true, true, true, false) && !auto(1, true, true, false, true), "refused by the driver, or halved; given up");
+        // Asked for by name the driver keeps them.
+        assert!(!own_hold(Holder::Driver, 1, true, false, false, driver_paces(1, true, false, false, || !int8_hold(1, true, true))));
     }
 
     #[test]

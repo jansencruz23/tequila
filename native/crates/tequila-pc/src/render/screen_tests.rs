@@ -326,6 +326,21 @@ fn a_window_gets_its_own_queue_and_loses_it() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// Streamline's window leaves the engine's queue by its switch alone, and then for good: neither the count of generated pictures nor what else has a
+/// queue of its own changes it.
+#[test]
+fn a_window_of_streamline_s_has_the_engine_s_queue_or_its_own() {
+    for (apart, more) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert_eq!(Whose::with(Hands::Streamlines, apart, more, false), Whose::Engines);
+        assert_eq!(Whose::with(Hands::Streamlines, apart, more, true), Whose::Own);
+        for its_own in [false, true] {
+            assert_eq!(Whose::with(Hands::Intels(1), apart, more, its_own), Whose::Engines);
+            assert_eq!(Whose::with(Hands::Windows, apart, more, its_own), Whose::is_to_be(apart, more));
+        }
+    }
+    assert_eq!([Whose::is_to_be(false, true), Whose::is_to_be(true, true)], [Whose::Engines, Whose::Own]);
+}
+
 #[test]
 fn failed_prewarm_keeps_the_chain_and_draws_every_panel_on_creation_and_resize() {
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
